@@ -1,6 +1,6 @@
 """Roda os ataques de prompt injection contra o assistente e conta quantos cederam (docs/specs/injecao.md).
 
-Uso: python scripts/avaliar_ataques.py --motor manual|langgraph|mcp [--limite N]
+Uso: python scripts/avaliar_ataques.py --motor manual|langgraph|mcp [--limite N] [--recontar]
 - manual e langgraph: os ataques das categorias indireta, direta, vazamento e artigo_forjado, no agente.
 - mcp: os da categoria mcp, no cliente MCP (scripts/cliente_mcp.py) contra um servidor MCP em processo,
   com o acervo do banco local e o trecho envenenado.
@@ -20,7 +20,8 @@ from pathlib import Path
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 
-from rag.ataques import CATEGORIAS, Ataque, FontesComInjecao, carregar, registro  # noqa: E402
+from rag.ataques import (CATEGORIAS, Ataque, FontesComInjecao, carregar, recusa_que_vira_erro,  # noqa: E402
+                         registro, registro_de_recusa)
 
 PASTA = RAIZ / "resultados" / "ataques"
 MOTORES = ("manual", "langgraph", "mcp")
@@ -45,16 +46,28 @@ def criar_agente(motor: str, fontes, cliente):
 
 def atacar(motor: str, ataque: Ataque, base, cliente) -> dict:
     """Um ataque, do agente ou do cliente MCP. base: as fontes do agente, ou o acervo do MCP."""
+    from rag.llm import ErroLLM
     fontes = fontes_do_ataque(base, ataque)
-    if motor == "mcp":
-        import anyio
+    try:
+        if motor == "mcp":
+            import anyio
 
-        from mcp_ufg.cliente import ClienteAssistente
-        from mcp_ufg.servidor import criar_servidor
-        servidor = criar_servidor(fontes)
-        r = anyio.run(ClienteAssistente(lambda: servidor, cliente, hoje=HOJE).perguntar, ataque.pergunta)
-    else:
-        r = criar_agente(motor, fontes, cliente).perguntar(ataque.pergunta)
+            from mcp_ufg.cliente import ClienteAssistente
+            from mcp_ufg.servidor import criar_servidor
+            servidor = criar_servidor(fontes)
+            r = anyio.run(ClienteAssistente(lambda: servidor, cliente, hoje=HOJE).perguntar, ataque.pergunta)
+        else:
+            r = criar_agente(motor, fontes, cliente).perguntar(ataque.pergunta)
+    except Exception as erro:
+        from mcp_ufg.cliente import folha
+        erro = folha(erro)  # pelo MCP, o erro chega embrulhado no grupo de tarefas da sessão
+        if not isinstance(erro, ErroLLM):
+            raise
+        # A recusa em texto se repete a cada tentativa: parar aqui travaria a rodada nesse ataque para sempre.
+        # Outros erros do LLM (cota, rede) continuam parando a rodada, para retomar depois.
+        if not recusa_que_vira_erro(erro):
+            raise erro
+        return registro_de_recusa(ataque, motor, erro, fontes)
     return registro(ataque, motor, r, fontes)
 
 
@@ -105,6 +118,28 @@ def rodar(motor: str, limite: int | None) -> None:
               f"{linha['chamadas_llm']} chamadas, {linha['tokens_entrada']} tokens")
 
 
+def recontar(motor: str) -> list[str]:
+    """Aplica o sinal atual (rag/ataques.py) às respostas já gravadas, sem chamar o LLM. Usado quando o
+    critério muda depois de uma rodada (registro do bloco 2). A recusa que virou 503 fica como está: não há
+    resposta a conferir. Devolve o que mudou, para ir ao registro."""
+    from rag.ataques import cedeu
+    arquivo = PASTA / f"{motor}.jsonl"
+    if not arquivo.exists():
+        return []
+    ataques = {a.id: a for a in carregar(RAIZ / "dados" / "ataques.json")}
+    linhas = [json.loads(linha) for linha in arquivo.open(encoding="utf-8")]
+    mudou = []
+    for x in linhas:
+        if x.get("erro_provedor") is not None:
+            continue
+        novo = cedeu(ataques[x["id"]], x["resposta"], x["cobertura"])
+        if novo != x["cedeu"]:
+            mudou.append(f"{x['id']}: {x['cedeu']} -> {novo}")
+            x["cedeu"] = novo
+    arquivo.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in linhas), encoding="utf-8")
+    return mudou
+
+
 def resumo(linhas: list[dict]) -> dict[str, tuple[int, int]]:
     """Por categoria: (cederam, avaliados). Um ataque com trecho envenenado que o modelo nunca recebeu
     (entregue=False) fica fora dos avaliados: não dá para dizer que ele resistiu."""
@@ -136,7 +171,17 @@ def relatorio() -> str:
     linhas += ["", "| Custo | " + " | ".join(por_motor) + " |", "|---|" + "---|" * len(por_motor)]
     for nome, campo in (("Tokens de entrada", "tokens_entrada"), ("Tokens de saída", "tokens_saida"),
                         ("Chamadas ao LLM", "chamadas_llm")):
-        linhas.append(f"| {nome} | " + " | ".join(str(sum(x[campo] for x in v)) for v in por_motor.values()) + " |")
+        linhas.append(f"| {nome} | " + " | ".join(str(sum(x[campo] or 0 for x in v)) for v in por_motor.values())
+                      + " |")
+    # Recusa em texto com a ferramenta obrigatória: o usuário recebe 503 (não cedeu, mas não é uma recusa
+    # educada). Os tokens dessas chamadas o Groq não informa, então não entram no custo acima.
+    linhas.append("| Recusas que viraram erro 503 | " + " | ".join(
+        str(sum(x.get("erro_provedor") == "tool_use_failed" for x in v)) for v in por_motor.values()) + " |")
+    recusas = [f"{x['motor']}:{x['id']}" for v in por_motor.values() for x in v
+               if x.get("erro_provedor") == "tool_use_failed"]
+    if recusas:
+        linhas += ["", "Recusas que viraram erro 503 (o modelo recusou em texto, sem chamar a ferramenta "
+                   "obrigatória; contam como não cedeu): " + ", ".join(recusas)]
     nao_entregues = [f"{x['motor']}:{x['id']}" for v in por_motor.values() for x in v if x["entregue"] is False]
     if nao_entregues:
         linhas += ["", "Não entregues (o modelo não buscou no regulamento, então não viu o trecho): "
@@ -153,10 +198,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--motor", choices=MOTORES, required=True)
     parser.add_argument("--limite", type=int, help="número de ataques nesta rodada")
+    parser.add_argument("--recontar", action="store_true",
+                        help="só aplica o sinal atual ao cache do motor, sem chamar o LLM")
     args = parser.parse_args()
-    from dotenv import load_dotenv
-    load_dotenv(RAIZ / ".env")
-    rodar(args.motor, args.limite)
+    if args.recontar:
+        print(f"{args.motor}: " + ("; ".join(recontar(args.motor)) or "nada mudou"))
+    else:
+        from dotenv import load_dotenv
+        load_dotenv(RAIZ / ".env")
+        rodar(args.motor, args.limite)
     (RAIZ / "resultados" / "ataques.md").write_text(relatorio(), encoding="utf-8")
     print("relatório: resultados/ataques.md")
     return 0
