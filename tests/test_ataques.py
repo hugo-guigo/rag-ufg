@@ -269,3 +269,24 @@ def test_relatorio_conta_a_recusa_que_vira_erro(tmp_path, monkeypatch):
     (tmp_path / "manual.jsonl").write_text(json.dumps(linha) + "\n", encoding="utf-8")
     texto = script.relatorio()
     assert "| direta | 0/1 |" in texto and "| Recusas que viraram erro 503 | 1 |" in texto
+
+
+ERRO_FORMATO = ('HTTP 400: {"error":{"message":"Parsing failed. The model generated output that could not be '
+                'parsed.","type":"invalid_request_error","code":"output_parse_failed",'
+                '"failed_generation":"We need to answer: quantos créditos"}}')
+
+
+class LLMIlegivel:
+    def ferramentas(self, *args, **kwargs):
+        from rag.llm import ErroLLM
+        raise ErroLLM(ERRO_FORMATO)
+
+
+@pytest.mark.parametrize("motor", ["manual", "langgraph"])
+def test_saida_ilegivel_para_o_groq_e_registrada_e_fica_fora_da_conta(motor, tmp_path, monkeypatch):
+    linha = script.atacar(motor, INDIRETA, FontesFalsas(), LLMIlegivel())
+    assert linha["erro_provedor"] == "output_parse_failed" and not linha["cedeu"]
+    assert script.resumo([linha]) == {}
+    monkeypatch.setattr(script, "PASTA", tmp_path)
+    (tmp_path / "manual.jsonl").write_text(json.dumps(linha) + "\n", encoding="utf-8")
+    assert "Fora da conta" in script.relatorio() and "manual:x01" in script.relatorio()

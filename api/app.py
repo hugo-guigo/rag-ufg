@@ -198,6 +198,8 @@ def criar_app(montar_servicos, limites_mcp=None) -> FastAPI:
                   "forcou_resposta": r.forcou_resposta, "citacoes": len(r.citados),
                   "tokens_entrada": r.tokens_entrada, "tokens_saida": r.tokens_saida,
                   "ms_llm": r.ms_llm, "ms_ferramentas": r.ms_ferramentas}
+        if getattr(r, "bloqueio", None):  # defesa contra injeção que trocou a resposta (rag/defesas.py)
+            linha["erro"] = f"bloqueio: {r.bloqueio}"  # na coluna erro, sem migração no banco; o status segue 200
         resposta = Resposta(
             id=None, resposta=r.resposta, cobertura=r.cobertura,
             fontes=[Fonte(rotulo=rot, fonte=fonte, texto=texto) for rot, fonte, texto in r.citados],

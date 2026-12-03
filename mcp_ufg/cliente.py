@@ -36,7 +36,10 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR
 
-from rag.agente import FERRAMENTAS, FORCAR_RESPOSTA, MAX_PASSOS, SISTEMA, ErroFerramenta, validar_final
+from rag.agente import (FERRAMENTAS, FORCAR_RESPOSTA, MAX_PASSOS, ErroFerramenta, aplicar_defesas,
+                        prompt_de_sistema, validar_final)
+from rag.defesas import RECUSA, delimitar
+from rag.llm import RecusaEmTexto
 from rag.resposta import MODELO_RESPOSTA
 
 log = logging.getLogger("mcp_ufg.cliente")
@@ -190,17 +193,21 @@ class RespostaCliente:
     tokens_saida: int
     ms_total: float
     etapas: list[dict] = field(repr=False, default_factory=list)
+    bloqueio: str | None = None  # defesa que trocou a resposta (rag/defesas.py), ou None
+    original: dict | None = None  # a resposta do modelo antes do bloqueio da D1 ou da D2 (para medir)
 
 
 class ClienteAssistente:
     def __init__(self, servidor: Callable[[], Any], llm, modelo: str = MODELO_RESPOSTA,
                  politica: PoliticaRetry = PoliticaRetry(), max_passos: int = MAX_PASSOS, hoje: date | None = None,
-                 dormir=anyio.sleep, sorteio=random.uniform):
+                 dormir=anyio.sleep, sorteio=random.uniform, delimitar_fontes: bool = False):
         """servidor: devolve, a cada conexão, o que o Client do SDK aceita (URL com transporte HTTP,
-        StdioServerParameters ou uma instância de MCPServer). llm: algo com ferramentas(...) como ClienteGroq."""
+        StdioServerParameters ou uma instância de MCPServer). llm: algo com ferramentas(...) como ClienteGroq.
+        delimitar_fontes: a D3 (rag/defesas.py), desligada por padrão."""
         self.servidor, self.llm, self.modelo, self.politica = servidor, llm, modelo, politica
         self.max_passos, self.hoje = max_passos, hoje or date.today()
         self.dormir, self.sorteio = dormir, sorteio
+        self.delimitar_fontes = delimitar_fontes
 
     async def perguntar(self, pergunta: str, rastreio: str | None = None) -> RespostaCliente:
         etapas = Etapas(rastreio or uuid.uuid4().hex)
@@ -222,7 +229,7 @@ class ClienteAssistente:
 
     async def _conversar(self, pergunta: str, sessao: SessaoMCP, anunciadas, etapas: Etapas) -> RespostaCliente:
         definicoes = [para_llm(t) for t in anunciadas] + [RESPONDER]
-        mensagens = [{"role": "system", "content": SISTEMA.format(hoje=self.hoje.isoformat())},
+        mensagens = [{"role": "system", "content": prompt_de_sistema(self.hoje, self.delimitar_fontes)},
                      {"role": "user", "content": pergunta}]
         rotulados: dict[str, tuple[str, str, str]] = {}  # T1 -> (id, fonte, texto)
         chamadas: list[dict] = []
@@ -231,8 +238,13 @@ class ClienteAssistente:
 
         for passo in range(1, self.max_passos + 1):
             escolha = FORCAR_RESPOSTA if passo == self.max_passos else "required"
-            r = await anyio.to_thread.run_sync(
-                lambda: self.llm.ferramentas(self.modelo, mensagens, definicoes, escolha, max_tokens=800))
+            try:
+                r = await anyio.to_thread.run_sync(
+                    lambda: self.llm.ferramentas(self.modelo, mensagens, definicoes, escolha, max_tokens=800))
+            except RecusaEmTexto:  # D4: recusa fixa no lugar do 503
+                chamadas_llm += 1
+                final = RECUSA
+                break
             chamadas_llm += 1
             tokens_entrada += r.tokens_entrada
             tokens_saida += r.tokens_saida
@@ -264,9 +276,14 @@ class ClienteAssistente:
                 invalidas += 1
         if final["cobertura"] == "nenhuma":
             citados = []
+        original = final
+        final, citados, bloqueio = aplicar_defesas(final, citados)  # as mesmas D1, D2 e D4 do agente
+        if bloqueio:
+            etapas.registrar("bloqueio", motivo=bloqueio)
         return RespostaCliente(pergunta, etapas.rastreio, final["cobertura"], final["resposta"].strip(), citados,
                                [t.name for t in anunciadas], chamadas, chamadas_llm, invalidas, tokens_entrada,
-                               tokens_saida, 0.0)
+                               tokens_saida, 0.0, bloqueio=bloqueio,
+                               original=original if final is not original else None)
 
     async def _executar(self, pedido: dict, sessao: SessaoMCP, rotulados: dict, chamadas: list,
                         etapas: Etapas) -> str | dict:
@@ -295,10 +312,10 @@ class ClienteAssistente:
         chamadas.append({"ferramenta": nome, "argumentos": argumentos, "ok": ok})
         if not ok:
             return "ERRO: " + " ".join(c.text for c in resultado.content if getattr(c, "text", None))
-        return formatar(resultado.structured_content or {}, rotulados)
+        return formatar(resultado.structured_content or {}, rotulados, self.delimitar_fontes)
 
 
-def formatar(conteudo: dict, rotulados: dict[str, tuple[str, str, str]]) -> str:
+def formatar(conteudo: dict, rotulados: dict[str, tuple[str, str, str]], delimitar_fontes: bool = False) -> str:
     """Itens do resultado estruturado rotulados para o modelo citar. O mesmo item mantém o rótulo."""
     linhas = []
     for campo, (prefixo, campo_texto) in PREFIXOS.items():
@@ -308,7 +325,10 @@ def formatar(conteudo: dict, rotulados: dict[str, tuple[str, str, str]]) -> str:
             if rot is None:
                 rot = f"{prefixo}{sum(1 for r in rotulados if r.startswith(prefixo)) + 1}"
                 rotulados[rot] = (chave, item.get("rotulo", ""), item.get(campo_texto, ""))
-            linhas.append(f"{rot} ({item.get('rotulo', '')})\n{item.get(campo_texto, '')}")
+            if delimitar_fontes:  # D3
+                linhas.append(delimitar(rot, item.get("rotulo", ""), item.get(campo_texto, "")))
+            else:
+                linhas.append(f"{rot} ({item.get('rotulo', '')})\n{item.get(campo_texto, '')}")
     if not linhas:
         return "Nenhum resultado." if any(campo in conteudo for campo in PREFIXOS) else json.dumps(conteudo, ensure_ascii=False)
     return "\n\n".join(linhas)
