@@ -58,14 +58,14 @@ def test_conversa_continua_depois_de_reiniciar_o_app(bancos):
     primeiro.perguntar("Quantas vezes posso trancar o curso?", thread_id=thread_id)
 
     # Outro processo (outra réplica, ou o app depois de ir a zero): só o banco liga os dois turnos.
-    segundo, llm = agente(pool, [[responder(resposta="Não, salvo exceções (Art. 75).")]])
+    segundo, llm = agente(pool, [[responder(resposta="Não, salvo exceções.")]])
     r = segundo.perguntar("Posso logo no primeiro semestre?", thread_id=thread_id)
 
     mensagens = llm.pedidos[0]["mensagens"]
     assert [m["role"] for m in mensagens] == ["system", "user", "assistant", "user"]
     assert mensagens[2]["content"] == "Até 4 semestres (Art. 73)."
     assert not any(m["role"] == "tool" for m in mensagens)  # as saídas das ferramentas não voltam
-    assert r.chamadas_llm == 1 and r.resposta == "Não, salvo exceções (Art. 75)."
+    assert r.chamadas_llm == 1 and r.resposta == "Não, salvo exceções."
 
 
 def test_limpeza_apaga_so_as_conversas_paradas_ha_mais_de_7_dias(bancos):
