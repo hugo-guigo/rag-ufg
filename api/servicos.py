@@ -54,18 +54,26 @@ def criar_agente(motor: str, fontes, cliente, pool=None):
     raise ValueError(f"AGENTE_MOTOR inválido: {motor!r} (use um de {MOTORES})")
 
 
-def servicos_do_ambiente() -> Servicos:
+def criar_pool(url: str, max_size: int = 4):
     from pgvector.psycopg import register_vector
     from psycopg_pool import ConnectionPool
 
+    return ConnectionPool(
+        url, min_size=1, max_size=max_size, open=True,
+        # prepare_threshold None: o pooler do Neon (PgBouncer em modo transação) não guarda comandos preparados
+        kwargs={"autocommit": True, "prepare_threshold": None},
+        configure=register_vector,
+        # Testa a conexão antes de entregá-la e abre outra se ela tiver caído. O Neon grátis suspende o banco
+        # depois de 5 min parado e fecha as conexões; sem isto, a primeira requisição depois da pausa pegava a
+        # conexão morta e devolvia 503 (visto no MCP da demo em 22/12/2026). Custa uma ida e volta ao banco.
+        check=ConnectionPool.check_connection)
+
+
+def servicos_do_ambiente() -> Servicos:
     from rag.embeddings import Embedder
     from rag.llm import ClienteGroq
 
-    pool = ConnectionPool(
-        os.environ["DATABASE_URL"], min_size=1, max_size=4, open=True,
-        # prepare_threshold None: o pooler do Neon (PgBouncer em modo transação) não guarda comandos preparados
-        kwargs={"autocommit": True, "prepare_threshold": None},
-        configure=register_vector)
+    pool = criar_pool(os.environ["DATABASE_URL"])
     embedder = Embedder("int8")
     embedder.pergunta("aquecimento")  # a primeira inferência do ONNX é mais lenta; paga no início
     fontes = FontesPool(pool, embedder)
