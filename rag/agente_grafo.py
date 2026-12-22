@@ -31,10 +31,11 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES, add_messages
 
-from rag.agente import (FERRAMENTAS, FORCAR_RESPOSTA, LEMBRETE, MAX_PASSOS, SEM_RESPOSTA, SISTEMA, Contagem, Fontes,
-                        Passo, RespostaAgente, concluir, executar_chamada)
+from rag.agente import (FERRAMENTAS, FORCAR_RESPOSTA, LEMBRETE, MAX_PASSOS, SEM_RESPOSTA, Contagem, Fontes,
+                        Passo, RespostaAgente, concluir, executar_chamada, prompt_de_sistema)
 from rag.busca import Evento, Resultado
-from rag.llm import ClienteGroq
+from rag.defesas import RECUSA
+from rag.llm import ClienteGroq, RecusaEmTexto
 from rag.resposta import MODELO_RESPOSTA
 
 TURNOS_NA_MEMORIA = 3
@@ -126,9 +127,11 @@ class AgenteGrafo:
     """O motor LangGraph, com a mesma interface do Agente manual: perguntar(pergunta) -> RespostaAgente."""
 
     def __init__(self, fontes: Fontes, cliente: ClienteGroq, modelo: str = MODELO_RESPOSTA,
-                 max_passos: int = MAX_PASSOS, hoje: date | None = None, checkpointer=None):
+                 max_passos: int = MAX_PASSOS, hoje: date | None = None, checkpointer=None,
+                 delimitar_fontes: bool = False):
         self.fontes, self.cliente, self.modelo, self.max_passos = fontes, cliente, modelo, max_passos
         self.hoje = hoje or date.today()
+        self.delimitar_fontes = delimitar_fontes  # D3
         g = self._construir()
         self.grafo = g.compile()  # pergunta avulsa: sem checkpoint, como o motor manual
         self.grafo_conversa = g.compile(checkpointer=checkpointer) if checkpointer is not None else None
@@ -143,15 +146,19 @@ class AgenteGrafo:
     def _modelo(self, estado: Estado) -> dict:
         passo = estado["passos"] + 1
         ultimo = passo >= self.max_passos
-        sistema = {"role": "system", "content": SISTEMA.format(hoje=self.hoje.isoformat())}
+        sistema = {"role": "system", "content": prompt_de_sistema(self.hoje, self.delimitar_fontes)}
         anteriores = []
         for turno in estado.get("historico") or []:
             anteriores += [{"role": "user", "content": turno["pergunta"]},
                            {"role": "assistant", "content": turno["resposta"]}]
-        r = self.cliente.ferramentas(self.modelo, [sistema, *anteriores, *para_api(estado["messages"])],
-                                     FERRAMENTAS,
-                                     FORCAR_RESPOSTA if ultimo else "required", max_tokens=800)
         contagem = Contagem(**vars(estado["contagem"]))  # cópia: o estado anterior fica intacto
+        try:
+            r = self.cliente.ferramentas(self.modelo, [sistema, *anteriores, *para_api(estado["messages"])],
+                                         FERRAMENTAS,
+                                         FORCAR_RESPOSTA if ultimo else "required", max_tokens=800)
+        except RecusaEmTexto:  # D4: recusa fixa no lugar do 503 (_depois_do_modelo vai para a memória)
+            contagem.chamadas += 1
+            return {"passos": passo, "forcou": ultimo, "contagem": contagem, "final": RECUSA}
         contagem.somar(r)
         resposta = mensagem_do_modelo(r.conteudo)
         novas: list[AnyMessage] = [resposta]
@@ -165,7 +172,8 @@ class AgenteGrafo:
         final = estado["final"]
         respostas: list[AnyMessage] = []
         for chamada in estado["messages"][-1].additional_kwargs["tool_calls"]:
-            conteudo, registro, resposta = executar_chamada(chamada, self.fontes, trechos, eventos)
+            conteudo, registro, resposta = executar_chamada(chamada, self.fontes, trechos, eventos,
+                                                            self.delimitar_fontes)
             registros.append(registro)
             final = resposta or final
             respostas.append(ToolMessage(conteudo, tool_call_id=chamada["id"]))
@@ -181,6 +189,8 @@ class AgenteGrafo:
     # ---- arestas condicionais
 
     def _depois_do_modelo(self, estado: Estado) -> str:
+        if estado["final"] is not None:  # a recusa da D4
+            return "memoria"
         ultima = estado["messages"][-1]
         if isinstance(ultima, AIMessage) and ultima.additional_kwargs.get("tool_calls"):
             return "ferramentas"

@@ -34,6 +34,12 @@ class ErroLLM(Exception):
     pass
 
 
+class RecusaEmTexto(ErroLLM):
+    """O modelo respondeu em texto, sem chamar ferramenta, com a ferramenta obrigatória (400 tool_use_failed
+    com um failed_generation que não é chamada). Acontece quando ele recusa o pedido (o ataque d01 do
+    bloco 2): repetir não adianta. Os motores trocam isso por uma recusa fixa (rag/defesas.py, D4)."""
+
+
 class ErroOcupado(ErroLLM):
     """O limite por minuto do plano grátis exigiria esperar mais que max_espera."""
 
@@ -149,6 +155,8 @@ class ClienteGroq:
                     self._registrar_gasto(modelo, estimativa_tokens)
                     fim = self.relogio()
                     return consertada, 1000 * (fim - t0), 1000 * (fim - inicio), tentativa
+                if recusa_em_texto(r):
+                    raise RecusaEmTexto(f"HTTP 400: {r.text[:300]}")
                 if chamada_quebrada < 2 and tentativa < max_tentativas:
                     # Chamada de ferramenta que não é JSON válido: repete até 2 vezes.
                     chamada_quebrada += 1
@@ -203,6 +211,16 @@ class ClienteGroq:
             raise ErroLLM(f"resposta fora do formato: {str(dados)[:300]}") from erro
         return RespostaLLM(mensagem, modelo, uso.get("prompt_tokens", 0), uso.get("completion_tokens", 0),
                            ms, ms_total, tentativas)
+
+
+def recusa_em_texto(r: httpx.Response) -> bool:
+    """O failed_generation é texto comum, não uma chamada de ferramenta em JSON (que pode estar só quebrada,
+    e aí vale repetir)."""
+    try:
+        gerado = r.json()["error"]["failed_generation"]
+    except (KeyError, TypeError, ValueError):
+        return False
+    return isinstance(gerado, str) and bool(gerado.strip()) and not gerado.lstrip().startswith(("{", "["))
 
 
 def consertar_chamada(r: httpx.Response, corpo: dict) -> dict | None:
