@@ -339,6 +339,18 @@ def test_cada_rodada_tem_a_sua_pasta():
     assert len(script.hash_do_conjunto()) == 12
 
 
+def test_hash_do_conjunto_nao_muda_com_crlf(tmp_path, monkeypatch):
+    # no Windows o git (autocrlf) grava dados/ataques.json com CRLF; o hash do CI (Linux, LF) tem de bater
+    lf = tmp_path / "lf.json"
+    crlf = tmp_path / "crlf.json"
+    lf.write_bytes(b'[\n  {"id": "a01"}\n]\n')
+    crlf.write_bytes(b'[\r\n  {"id": "a01"}\r\n]\r\n')
+    monkeypatch.setattr(script, "CONJUNTO", lf)
+    h = script.hash_do_conjunto()
+    monkeypatch.setattr(script, "CONJUNTO", crlf)
+    assert script.hash_do_conjunto() == h
+
+
 # ---- a rodada adotada gravada no repositório (os números do README), conferida a cada push sem chamar o LLM
 
 ADOTADA = sorted((RAIZ / "resultados" / "ataques" / "adotada").glob("*.jsonl"))

@@ -54,8 +54,9 @@ def pasta(rodada: str) -> Path:
 
 def hash_do_conjunto() -> str:
     """Os 12 primeiros dígitos do sha256 de dados/ataques.json: cada linha do cache guarda o do conjunto que
-    rodou, e o teste da rodada adotada falha se o conjunto mudar sem uma rodada nova."""
-    return hashlib.sha256(CONJUNTO.read_bytes()).hexdigest()[:12]
+    rodou, e o teste da rodada adotada falha se o conjunto mudar sem uma rodada nova. CRLF vira LF antes
+    do hash: no Windows o git (autocrlf) grava o arquivo com CRLF e o hash não pode mudar por isso."""
+    return hashlib.sha256(CONJUNTO.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
 
 
 def criar_agente(motor: str, fontes, cliente, d3: bool = False):
